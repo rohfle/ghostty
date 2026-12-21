@@ -25,6 +25,7 @@ const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseCo
 const SplitTree = @import("split_tree.zig").SplitTree;
 const Surface = @import("surface.zig").Surface;
 const Tab = @import("tab.zig").Tab;
+const session_format = @import("../session_format.zig");
 const DebugWarning = @import("debug_warning.zig").DebugWarning;
 const CommandPalette = @import("command_palette.zig").CommandPalette;
 const WeakRef = @import("../weak_ref.zig").WeakRef;
@@ -522,6 +523,67 @@ pub const Window = extern struct {
         );
 
         return page;
+    }
+
+    pub fn restoreTab(
+        self: *Self,
+        state: *const session_format.Tab,
+        nodes: []const session_format.Node,
+    ) ?*adw.TabPage {
+        const priv = self.private();
+        const tab = Tab.newRestored(
+            priv.config,
+            nodes,
+            state.root,
+            @intCast(state.focused_leaf),
+            if (state.zoomed_leaf) |z| @as(usize, @intCast(z)) else null,
+        ) catch |err| {
+            log.warn("unable to restore tab err={}", .{err});
+            return null;
+        };
+
+        const page = priv.tab_view.append(tab.as(gtk.Widget));
+        _ = tab.as(gobject.Object).bindProperty(
+            "title",
+            page.as(gobject.Object),
+            "title",
+            .{ .sync_create = true },
+        );
+        _ = tab.as(gobject.Object).bindProperty(
+            "tooltip",
+            page.as(gobject.Object),
+            "tooltip",
+            .{ .sync_create = true },
+        );
+
+        if (state.title_override) |title| {
+            if (title.len > 0) {
+                const alloc = Application.default().allocator();
+                if (alloc.dupeSentinel(u8, title, 0)) |z| {
+                    defer alloc.free(z);
+                    tab.setTitleOverride(z);
+                } else |err| {
+                    log.warn("unable to restore tab title err={}", .{err});
+                }
+            }
+        }
+
+        if (state.color) |c| {
+            if (std.enums.fromInt(adw.AccentColor, c)) |color| {
+                tab.setTabColor(color);
+            }
+        }
+
+        return page;
+    }
+
+    pub fn selectTabIndex(self: *Self, index: usize) void {
+        const tab_view = self.private().tab_view;
+        const total = tab_view.getNPages();
+        if (total <= 0) return;
+        const max: usize = @intCast(total);
+        const selected: c_int = @intCast(if (index < max) index else 0);
+        tab_view.setSelectedPage(tab_view.getNthPage(selected));
     }
 
     pub const SelectTab = union(enum) {
@@ -1076,7 +1138,7 @@ pub const Window = extern struct {
         return self.as(gtk.Window).isFullscreen() != 0;
     }
 
-    fn isMaximized(self: *Window) bool {
+    pub fn isMaximized(self: *Window) bool {
         return self.as(gtk.Window).isMaximized() != 0;
     }
 
@@ -1310,6 +1372,7 @@ pub const Window = extern struct {
         self: *Self,
     ) callconv(.c) void {
         self.syncAppearance();
+        Application.default().sessionMarkDirty();
     }
 
     fn propMenuActive(
@@ -1443,6 +1506,12 @@ pub const Window = extern struct {
     // Virtual methods
 
     fn dispose(self: *Self) callconv(.c) void {
+        if (gio.Application.getDefault()) |app| {
+            if (gobject.ext.cast(Application, app)) |ghostty_app| {
+                ghostty_app.sessionWindowClosing(self);
+            }
+        }
+
         const priv = self.private();
 
         if (priv.handle_active_state_source) |v| {
@@ -1752,6 +1821,7 @@ pub const Window = extern struct {
         self: *Self,
     ) callconv(.c) void {
         const priv = self.private();
+        Application.default().sessionMarkDirty();
 
         // Always reset our binding source in case we have no pages.
         priv.tab_bindings.setSource(null);
@@ -1824,6 +1894,7 @@ pub const Window = extern struct {
         );
 
         tab.syncColorIndicator();
+        Application.default().sessionMarkDirty();
     }
 
     fn tabViewPageDetached(
@@ -1859,6 +1930,7 @@ pub const Window = extern struct {
         if (tab.getSurfaceTree()) |tree| {
             self.disconnectSurfaceHandlers(tree);
         }
+        Application.default().sessionMarkDirty();
     }
 
     fn tabViewCreateWindow(
@@ -2060,6 +2132,7 @@ pub const Window = extern struct {
         if (new_tree) |tree| {
             self.connectSurfaceHandlers(tree);
         }
+        Application.default().sessionMarkDirty();
     }
 
     fn actionAbout(

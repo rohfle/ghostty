@@ -174,6 +174,10 @@ selection_scroll_active: bool = false,
 /// always enabled in this state.
 readonly: bool = false,
 
+/// True if this surface was started with an explicit command rather than
+/// the default shell. Explicit-command surfaces are not restored on launch.
+has_custom_command: bool = false,
+
 /// Used to send notifications that long running commands have finished.
 /// Requires that shell integration be active. Should represent a nanosecond
 /// precision timestamp. It does not necessarily need to correspond to the
@@ -657,6 +661,12 @@ pub fn init(
         }
         break :command config.command;
     };
+    self.has_custom_command = command != null and
+        (config.@"_command-explicit" or
+        config_original.@"_command-explicit" or
+        (app.first and config.@"initial-command" != null) or
+        config.@"_xdg-terminal-exec" or
+        config_original.@"_xdg-terminal-exec");
 
     // Start our IO implementation
     // This separate block ({}) is important because our errdefers must

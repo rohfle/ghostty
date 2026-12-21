@@ -2278,17 +2278,37 @@ keybind: Keybinds = .{},
 ///
 ///   * `default` will use the default system behavior. On macOS, this
 ///     will only save state if the application is forcibly terminated
-///     or if it is configured systemwide via Settings.app.
+///     or if it is configured systemwide via Settings.app. On Linux/GTK,
+///     this disables session restore and removes any saved session at startup.
 ///
-///   * `never` will never save window state.
+///   * `never` will never save window state. On Linux/GTK, this disables
+///     session restore and removes any saved session at startup.
 ///
-///   * `always` will always save window state whenever Ghostty is exited.
+///   * `always` will always save window state whenever Ghostty is exited. On
+///     Linux/GTK, this will enable saving and restoring of session state.
+///
+/// The following is saved when `window-save-state` is set to `always` on Linux/GTK:
+///     - Windows (order and maximized state)
+///     - Tabs (order, focused tab, title overrides, and colors)
+///     - Split layout, ratios, zoom, and focused pane
+///     - Per-pane working directories
+///
+/// When changes to these properties occur on Linux/GTK, state is saved to
+/// `$XDG_STATE_HOME/ghostty/session.json` with a 500ms debounce.
+/// State is also saved when the last window is closed or if Ghostty exits.
+///
+/// Limitations on Linux/GTK:
+///     - Window position and size are not restored on Linux/GTK.
+///     - Scrollback of content is not saved.
+///     - Surfaces started with an explicit command are not saved and restored.
+///     - Launching with an explicit command does not restore, and the saved
+///       session is not modified if it exists.
 ///
 /// If you change this value to `never` while Ghostty is not running, the next
 /// Ghostty launch will NOT restore the window state.
 ///
-/// If you change this value to `default` while Ghostty is not running and the
-/// previous exit saved state, the next Ghostty launch will still restore the
+/// On macOS, if you change this value to `default` while Ghostty is not running and
+/// the previous exit has saved state, the next Ghostty launch will still restore the
 /// window state. This is because Ghostty cannot know if the previous exit was
 /// due to a forced save or not (macOS doesn't provide this information).
 ///
@@ -2298,7 +2318,7 @@ keybind: Keybinds = .{},
 ///
 /// The default value is `default`.
 ///
-/// This is currently only supported on macOS. This has no effect on Linux.
+/// This is currently supported on macOS and Linux/GTK.
 @"window-save-state": WindowSaveState = .default,
 
 /// Resize the window in discrete increments of the focused surface's cell size.
@@ -4069,6 +4089,10 @@ _replay_steps: std.ArrayList(Replay.Step) = .empty,
 /// Set to true if Ghostty was executed as xdg-terminal-exec on Linux.
 @"_xdg-terminal-exec": bool = false,
 
+/// Set to true if `command` was explicitly configured (config file, CLI,
+/// or an apprt override) rather than resolved from the default shell.
+@"_command-explicit": bool = false,
+
 pub fn deinit(self: *Config) void {
     if (self._arena) |arena| arena.deinit();
     self.* = undefined;
@@ -4255,6 +4279,30 @@ test "window-close-tab-focus" {
             WindowCloseTabFocus.left,
             cfg.@"window-close-tab-focus",
         );
+    }
+}
+
+test "explicit command flag" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    {
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        try testing.expect(!cfg.@"_command-explicit");
+    }
+
+    {
+        const data = "command = /bin/sh\n";
+        var reader: std.Io.Reader = .fixed(data);
+        var cfg = try Config.default(alloc);
+        defer cfg.deinit();
+        try cfg.loadReader(
+            alloc,
+            &reader,
+            "/home/ghostty/.config/ghostty/config.ghostty",
+        );
+        try testing.expect(cfg.@"_command-explicit");
     }
 }
 
@@ -5028,6 +5076,12 @@ pub fn parseManuallyHook(
     arg: []const u8,
     iter: anytype,
 ) !bool {
+    if (std.mem.startsWith(u8, arg, "--command=") and
+        arg.len > "--command=".len)
+    {
+        self.@"_command-explicit" = true;
+    }
+
     if (std.mem.eql(u8, arg, "-e")) {
         // Add the special -e marker. This prevents:
         // (1) config-file from adding args to the end (see #2908)

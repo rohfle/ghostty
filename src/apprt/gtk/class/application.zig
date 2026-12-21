@@ -41,6 +41,8 @@ const Surface = @import("surface.zig").Surface;
 const SplitTree = @import("split_tree.zig").SplitTree;
 const Window = @import("window.zig").Window;
 const Tab = @import("tab.zig").Tab;
+const Session = @import("../session.zig").Session;
+const session_format = @import("../session_format.zig");
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
 const ConfigErrorsDialog = @import("config_errors_dialog.zig").ConfigErrorsDialog;
 const GlobalShortcuts = @import("global_shortcuts.zig").GlobalShortcuts;
@@ -192,6 +194,9 @@ pub const Application = extern struct {
         /// once. This prevents quitting the app before we've shown one
         /// window.
         requested_window: bool = false,
+
+        /// Session save/restore state for this launch.
+        session: Session = .{},
 
         /// This is set to false internally when the event loop
         /// should exit and the application should quit. This must
@@ -433,6 +438,7 @@ pub const Application = extern struct {
             .saved_language = saved_language,
             .open_uri = .init(rt_app),
         };
+        priv.session = .{};
 
         // Signals
         _ = gobject.Object.signals.notify.connect(
@@ -465,6 +471,7 @@ pub const Application = extern struct {
     pub fn deinit(self: *Self) void {
         const alloc = self.allocator();
         const priv: *Private = self.private();
+        priv.session.deinit(alloc);
         priv.config.unref();
         priv.winproto.deinit();
         priv.open_uri.deinit();
@@ -552,11 +559,14 @@ pub const Application = extern struct {
         //
         // https://gitlab.gnome.org/GNOME/glib/-/blob/bd2ccc2f69ecfd78ca3f34ab59e42e2b462bad65/gio/gapplication.c#L2302
         const priv = self.private();
+        priv.session.startup(self);
         {
             // We need to scope any config access because once we run our
             // event loop, this can change out from underneath us.
             const config = priv.config.get();
-            if (config.@"initial-window") self.as(gio.Application).activate();
+            if (config.@"initial-window") {
+                self.as(gio.Application).activate();
+            }
         }
 
         // If we are NOT the primary instance, then we never want to run.
@@ -668,6 +678,8 @@ pub const Application = extern struct {
     }
 
     fn quitNow(self: *Self) void {
+        self.private().session.flushForQuit();
+
         // Get all our windows and destroy them, forcing them to free.
         const list = gtk.Window.listToplevels();
         defer list.free();
@@ -760,7 +772,10 @@ pub const Application = extern struct {
 
             .open_url => Action.openUrl(self, value),
 
-            .pwd => Action.pwd(target, value),
+            .pwd => {
+                Action.pwd(target, value);
+                self.sessionMarkDirty();
+            },
 
             .present_terminal => return Action.presentTerminal(target),
 
@@ -850,6 +865,18 @@ pub const Application = extern struct {
     /// Returns the apprt application associated with this application.
     pub fn rt(self: *Self) *ApprtApp {
         return self.private().rt_app;
+    }
+
+    pub fn sessionMarkDirty(self: *Self) void {
+        self.private().session.markDirty();
+    }
+
+    pub fn sessionWindowClosing(self: *Self, win: *Window) void {
+        self.private().session.windowClosing(win);
+    }
+
+    pub fn setRequestedWindow(self: *Self) void {
+        self.private().requested_window = true;
     }
 
     /// Returns the app winproto implementation.
@@ -1551,6 +1578,10 @@ pub const Application = extern struct {
             self.as(Parent),
         );
 
+        // Desktop/D-Bus launches start with initial-window=false and activate
+        // later, so restore the saved session here instead of in run().
+        if (self.private().session.tryRestore(self)) return;
+
         // We're the app mailbox's only consumer, so pushing to it could
         // block forever.
         self.core().newWindow(self.rt(), null) catch |err| {
@@ -2118,6 +2149,55 @@ pub const Application = extern struct {
             url,
         ) catch |err| log.warn("unable to open url: {}", .{err});
     }
+
+    fn presentWindow(self: *Self, win: *Window) void {
+        _ = self;
+
+        // Estimate the initial window size before presenting so the window
+        // manager can position it correctly.
+        if (win.getActiveSurface()) |surface| {
+            surface.estimateInitialSize();
+            if (surface.getDefaultSize()) |size| {
+                win.as(gtk.Window).setDefaultSize(
+                    @intCast(size.width),
+                    @intCast(size.height),
+                );
+            }
+        }
+
+        // Show the window
+        gtk.Window.present(win.as(gtk.Window));
+    }
+
+    pub fn restoreWindow(
+        self: *Self,
+        state: *const session_format.Window,
+        nodes: []const session_format.Node,
+    ) !void {
+        const win = Window.new(self, .{});
+        _ = gobject.Object.bindProperty(
+            self.as(gobject.Object),
+            "config",
+            win.as(gobject.Object),
+            "config",
+            .{},
+        );
+
+        var restored: usize = 0;
+        for (state.tabs) |*tab_state| {
+            if (win.restoreTab(tab_state, nodes) != null) restored += 1;
+        }
+        if (restored == 0) {
+            win.as(gtk.Window).destroy();
+            return;
+        }
+
+        win.selectTabIndex(state.focused_tab);
+        if (state.maximized) {
+            win.as(gtk.Window).maximize();
+        }
+        self.presentWindow(win);
+    }
 };
 
 /// All apprt action handlers
@@ -2633,20 +2713,7 @@ const Action = struct {
             .title = overrides.title,
         });
 
-        // Estimate the initial window size before presenting so the window
-        // manager can position it correctly.
-        if (win.getActiveSurface()) |surface| {
-            surface.estimateInitialSize();
-            if (surface.getDefaultSize()) |size| {
-                win.as(gtk.Window).setDefaultSize(
-                    @intCast(size.width),
-                    @intCast(size.height),
-                );
-            }
-        }
-
-        // Show the window
-        gtk.Window.present(win.as(gtk.Window));
+        self.presentWindow(win);
     }
 
     pub fn openConfig(self: *Application, value: apprt.action.OpenConfig) bool {

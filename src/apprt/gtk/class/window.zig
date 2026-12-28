@@ -479,10 +479,14 @@ pub const Window = extern struct {
 
     /// Present the window and focus the new tab's active surface.
     fn presentNewTab(self: *Self, page: *adw.TabPage) void {
-        if (gobject.ext.cast(Tab, page.getChild())) |tab| {
-            if (tab.getActiveSurface()) |surface| surface.present();
-        }
+        // GTK uses the activation token supplied with the IPC action (or
+        // inherited by the primary instance) to focus the existing window.
         self.as(gtk.Window).present();
+        if (gobject.ext.cast(Tab, page.getChild())) |tab| {
+            if (tab.getActiveSurface()) |surface| {
+                surface.grabFocus();
+            }
+        }
     }
 
     const NewTabPlacement = enum {

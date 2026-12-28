@@ -19,16 +19,34 @@
 
 from pathlib import Path
 import gettext
+import gi
 from gi.repository import Nautilus, GObject, Gio
+
+try:
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk
+except (ImportError, ValueError):
+    Gdk = None
 
 DOMAIN = "com.mitchellh.ghostty"
 locale_dir = Path(__file__).absolute().parents[2] / "locale"
 _ = gettext.translation(DOMAIN, locale_dir, fallback=True).gettext
 
 def open_in_ghostty_activated(_menu, paths):
+    display = Gdk.Display.get_default() if Gdk else None
+    try:
+        app_info = Gio.DesktopAppInfo.new(DOMAIN + ".desktop")
+    except TypeError:
+        app_info = None
     for path in paths:
-        cmd = ['ghostty', f'--working-directory={path}']
-        Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE)
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+        if display is not None:
+            context = display.get_app_launch_context()
+            token = context.get_startup_notify_id(app_info, None)
+            if token:
+                launcher.setenv("XDG_ACTIVATION_TOKEN", token)
+                launcher.setenv("DESKTOP_STARTUP_ID", token)
+        launcher.spawnv(['ghostty', f'--working-directory={path}'])
 
 
 def get_paths_to_open(files):

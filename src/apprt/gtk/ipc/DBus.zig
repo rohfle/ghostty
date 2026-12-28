@@ -145,7 +145,8 @@ pub fn send(self: *Self) (std.Io.Writer.Error || apprt.ipc.Errors)!void {
     // Add the parameters to the payload.
     self.payload_builder.addValue(parameters);
 
-    // Add the platform data to the payload.
+    // Add the platform data to the payload. GTK consumes these keys before
+    // dispatching the action and uses the token when presenting the window.
     {
         const platform_data_variant_type = glib.VariantType.new("a{sv}");
         defer platform_data_variant_type.free();
@@ -153,7 +154,21 @@ pub fn send(self: *Self) (std.Io.Writer.Error || apprt.ipc.Errors)!void {
         self.payload_builder.open(platform_data_variant_type);
         defer self.payload_builder.close();
 
-        // We have no platform data.
+        const environ = global.environ();
+        const token = environ.getPosix("XDG_ACTIVATION_TOKEN") orelse
+            environ.getPosix("DESKTOP_STARTUP_ID");
+        if (token) |value| if (value.len > 0) {
+            inline for (.{ "activation-token", "desktop-startup-id" }) |key| {
+                const option = glib.VariantType.new("{sv}");
+                defer option.free();
+
+                self.payload_builder.open(option);
+                defer self.payload_builder.close();
+
+                self.payload_builder.add("s", key);
+                self.payload_builder.add("v", glib.Variant.newString(value.ptr));
+            }
+        };
     }
 
     const payload = self.payload_builder.end();
@@ -162,11 +177,13 @@ pub fn send(self: *Self) (std.Io.Writer.Error || apprt.ipc.Errors)!void {
         var err_: ?*glib.Error = null;
         defer if (err_) |err| err.free();
 
+        // Use the freedesktop Application interface so GTK processes the
+        // platform data (including the activation token) before dispatching.
         const result_ = self.dbus.callSync(
             self.bus_name,
             self.object_path,
-            "org.gtk.Actions",
-            "Activate",
+            "org.freedesktop.Application",
+            "ActivateAction",
             payload,
             null, // We don't care about the return type, we don't do anything with it.
             .{}, // no flags

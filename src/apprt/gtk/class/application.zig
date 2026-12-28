@@ -1886,6 +1886,12 @@ pub const Application = extern struct {
             break :overrides Overrides.parse(alloc, &arguments_it) catch null;
         };
 
+        // Desktop launches can start without a window. Restore session state
+        // before opening the requested window.
+        if (@as(?*glib.List, self.as(gtk.Application).getWindows()) == null) {
+            _ = self.private().session.tryRestore(self);
+        }
+
         Action.newWindow(
             self,
             null,
@@ -1958,7 +1964,7 @@ pub const Application = extern struct {
             }
             find_focused: {
                 break :surface core_app.focusedSurface() orelse {
-                    log.warn("new-tab: unable to find surface", .{});
+                    log.debug("new-tab: no focused surface", .{});
                     break :find_focused;
                 };
             }
@@ -1980,6 +1986,21 @@ pub const Application = extern struct {
                 log.warn("new-tab: unable to create tab", .{});
             }
         } else {
+            // Desktop launches can start without a window. Restore session
+            // state first, then add the requested tab to the restored window.
+            if (surface_id_ == null and
+                @as(?*glib.List, self.as(gtk.Application).getWindows()) == null and
+                self.private().session.tryRestore(self))
+            {
+                if (core_app.focusedSurface()) |surface| {
+                    if (Action.newTab(.{ .surface = surface }, overrides)) return;
+                }
+                if (lastWindow(self)) |win| {
+                    win.newTab(null, overrides);
+                    return;
+                }
+            }
+
             Action.newWindow(
                 self,
                 null,
@@ -1993,6 +2014,23 @@ pub const Application = extern struct {
                 log.warn("new-tab: unable to create new window: {t}", .{err});
             };
         }
+    }
+
+    /// Returns the last regular window, skipping quick terminals.
+    ///
+    /// Used after restoring windows before GTK has realized surfaces or
+    /// delivered focus events.
+    fn lastWindow(self: *Application) ?*Window {
+        var result: ?*Window = null;
+        var list: ?*glib.List = @as(?*glib.List, self.as(gtk.Application).getWindows());
+        while (list) |node| : (list = node.f_next) {
+            const data = node.f_data orelse continue;
+            const gtk_window: *gtk.Window = @ptrCast(@alignCast(data));
+            const win = gobject.ext.cast(Window, gtk_window) orelse continue;
+            if (win.isQuickTerminal()) continue;
+            result = win;
+        }
+        return result;
     }
 
     pub fn actionOpenConfig(

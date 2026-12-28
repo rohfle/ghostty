@@ -560,16 +560,57 @@ pub const Application = extern struct {
         // https://gitlab.gnome.org/GNOME/glib/-/blob/bd2ccc2f69ecfd78ca3f34ab59e42e2b462bad65/gio/gapplication.c#L2302
         const priv = self.private();
         priv.session.startup(self);
+        const remote = self.as(gio.Application).getIsRemote() != 0;
         {
             // We need to scope any config access because once we run our
             // event loop, this can change out from underneath us.
             const config = priv.config.get();
-            if (config.@"initial-window") self.as(gio.Application).activate();
+            if (config._forward_working_directory) |wd| {
+                // CLI launches join the running instance as a new tab. If no
+                // instance exists, restore session state and add the tab to
+                // the restored window, falling back to a new window.
+                if (remote) {
+                    var arena = std.heap.ArenaAllocator.init(priv.core_app.alloc);
+                    defer arena.deinit();
+                    const alloc = arena.allocator();
+                    const arguments = try alloc.alloc([:0]const u8, 1);
+                    arguments[0] = try alloc.printSentinel("--working-directory={s}", .{wd}, 0);
+                    const target: apprt.ipc.Target = if (config.class) |class|
+                        .{ .class = class }
+                    else
+                        .detect;
+                    _ = ApprtApp.performIpc(alloc, target, .new_tab, .{
+                        .surface_id = 0,
+                        .arguments = arguments,
+                    }) catch |err| blk: {
+                        log.warn("unable to forward working directory err={}", .{err});
+                        break :blk false;
+                    };
+                } else {
+                    _ = priv.session.tryRestore(self);
+                    var overrides: Overrides = .none;
+                    overrides.working_directory = wd;
+                    if (priv.core_app.focusedSurface()) |surface| {
+                        if (!Action.newTabEnd(.{ .surface = surface }, overrides)) {
+                            log.warn("error opening new tab on CLI launch", .{});
+                        }
+                    } else if (lastWindow(self)) |win| {
+                        win.newTabEnd(null, overrides);
+                    } else {
+                        Action.newWindow(self, null, overrides) catch |err| log.warn(
+                            "error opening new window on CLI launch err={}",
+                            .{err},
+                        );
+                    }
+                }
+            } else if (config.@"initial-window") {
+                self.as(gio.Application).activate();
+            }
         }
 
         // If we are NOT the primary instance, then we never want to run.
         // This means that another instance of the GTK app is running.
-        if (self.as(gio.Application).getIsRemote() != 0) {
+        if (remote) {
             log.debug(
                 "application is remote, exiting run loop after activation",
                 .{},
@@ -1972,7 +2013,7 @@ pub const Application = extern struct {
         };
 
         if (surface_) |surface| {
-            if (!Action.newTab(
+            if (!Action.newTabEnd(
                 .{
                     .surface = surface,
                 },
@@ -1986,17 +2027,24 @@ pub const Application = extern struct {
                 log.warn("new-tab: unable to create tab", .{});
             }
         } else {
-            // Desktop launches can start without a window. Restore session
-            // state first, then add the requested tab to the restored window.
-            if (surface_id_ == null and
-                @as(?*glib.List, self.as(gtk.Application).getWindows()) == null and
-                self.private().session.tryRestore(self))
-            {
-                if (core_app.focusedSurface()) |surface| {
-                    if (Action.newTab(.{ .surface = surface }, overrides)) return;
+            if (surface_id_ == null) {
+                // Desktop launches can start without a window. Restore session
+                // state first, then add the requested tab to the restored window.
+                if (@as(?*glib.List, self.as(gtk.Application).getWindows()) == null and
+                    self.private().session.tryRestore(self))
+                {
+                    if (core_app.focusedSurface()) |surface| {
+                        if (Action.newTabEnd(.{ .surface = surface }, overrides)) return;
+                    }
+                    if (lastWindow(self)) |win| {
+                        win.newTabEnd(null, overrides);
+                        return;
+                    }
                 }
+
+                // Focus can be temporarily absent while a window is open.
                 if (lastWindow(self)) |win| {
-                    win.newTab(null, overrides);
+                    win.newTabEnd(null, overrides);
                     return;
                 }
             }
@@ -2018,8 +2066,7 @@ pub const Application = extern struct {
 
     /// Returns the last regular window, skipping quick terminals.
     ///
-    /// Used after restoring windows before GTK has realized surfaces or
-    /// delivered focus events.
+    /// Used when focus has not yet been delivered or is temporarily absent.
     fn lastWindow(self: *Application) ?*Window {
         var result: ?*Window = null;
         var list: ?*glib.List = @as(?*glib.List, self.as(gtk.Application).getWindows());
@@ -2670,6 +2717,14 @@ const Action = struct {
     }
 
     pub fn newTab(target: apprt.Target, overrides: Overrides) bool {
+        return newTabAt(target, overrides, false);
+    }
+
+    pub fn newTabEnd(target: apprt.Target, overrides: Overrides) bool {
+        return newTabAt(target, overrides, true);
+    }
+
+    fn newTabAt(target: apprt.Target, overrides: Overrides, at_end: bool) bool {
         switch (target) {
             .app => {
                 log.warn("new tab to app is unexpected", .{});
@@ -2688,12 +2743,21 @@ const Action = struct {
                     log.warn("surface is not in a window, ignoring new_tab", .{});
                     return false;
                 };
-                window.newTab(core, .{
-                    .command = overrides.command,
-                    .shell_integration = overrides.shell_integration,
-                    .working_directory = overrides.working_directory,
-                    .title = overrides.title,
-                });
+                if (at_end) {
+                    window.newTabEnd(core, .{
+                        .command = overrides.command,
+                        .shell_integration = overrides.shell_integration,
+                        .working_directory = overrides.working_directory,
+                        .title = overrides.title,
+                    });
+                } else {
+                    window.newTab(core, .{
+                        .command = overrides.command,
+                        .shell_integration = overrides.shell_integration,
+                        .working_directory = overrides.working_directory,
+                        .title = overrides.title,
+                    });
+                }
                 return true;
             },
         }

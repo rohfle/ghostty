@@ -2303,6 +2303,12 @@ keybind: Keybinds = .{},
 ///     - Surfaces started with an explicit command are not saved or restored.
 ///     - Launching with an explicit command does not restore or modify session
 ///       state.
+///     - Plain CLI launches and CLI `--working-directory` launches while
+///       single-instance mode is enabled open as a new tab in the running
+///       instance, saved with the rest of the session state. If no instance is
+///       running, session state is restored and the tab is added to the restored
+///       window. With `gtk-single-instance = false`, the launch starts a
+///       separate instance and does not save or restore session state.
 ///     - `+new-tab --working-directory=...` restores session state when no
 ///       Ghostty window exists and adds the requested tab to the restored window.
 ///     - Launches with `gtk-single-instance = false` do not save or restore
@@ -3832,20 +3838,14 @@ else
 ///
 /// If `false`, each new ghostty process will launch a separate application.
 ///
-/// If `detect`, Ghostty will assume true (single instance) unless one of
-/// the following scenarios is found:
+/// If `detect`, Ghostty uses single-instance mode unless the launch carries CLI
+/// configuration overrides that cannot be forwarded to the running instance.
+/// Plain launches and launches that only set `--working-directory` stay in
+/// single-instance mode and open as a new tab in the running instance.
+/// Explicit commands (`-e`) and `--gtk-single-instance=false` start a separate
+/// instance.
 ///
-/// 1. TERM_PROGRAM environment variable is a non-empty value. In this
-/// case, we assume Ghostty is being launched from a graphical terminal
-/// session and you want a dedicated instance.
-///
-/// 2. Any CLI arguments exist. In this case, we assume you are passing
-/// custom Ghostty configuration. Single instance mode inherits the
-/// configuration from when it was launched, so we must disable single
-/// instance to load the new configuration.
-///
-/// If either of these scenarios is producing a false positive, you can
-/// set this configuration explicitly to the behavior you want.
+/// Set this configuration explicitly to force either behavior.
 ///
 /// The pre-1.2 option `desktop` has been deprecated. Please replace
 /// this with `detect`.
@@ -4098,6 +4098,11 @@ _replay_steps: std.ArrayList(Replay.Step) = .empty,
 /// True when `command` was explicitly configured (config file, CLI, or an
 /// apprt override) rather than resolved from the default shell.
 @"_command-explicit": bool = false,
+
+/// Working directory to pass to the running single-instance app for this CLI
+/// launch. Null when this launch should run normally or start a separate
+/// instance.
+_forward_working_directory: ?[:0]const u8 = null,
 
 pub fn deinit(self: *Config) void {
     if (self._arena) |arena| arena.deinit();
@@ -5009,18 +5014,28 @@ pub fn finalize(self: *Config) !void {
     self.@"working-directory" = wd;
 
     // Apprt-specific defaults
+    const forwardable_cli = cliLaunchForwardable();
     switch (build_config.app_runtime) {
         .none => {},
         .gtk => {
             switch (self.@"gtk-single-instance") {
                 .true, .false => {},
 
-                // For detection, we assume single instance unless we're
-                // in a CLI environment, then we disable single instance.
-                .detect => self.@"gtk-single-instance" = if (probable_cli)
+                // For detection, assume single instance unless the CLI carries
+                // configuration overrides we can't forward to the running app.
+                .detect => self.@"gtk-single-instance" = if (probable_cli and !forwardable_cli)
                     .false
                 else
                     .true,
+            }
+
+            if (self.@"gtk-single-instance" == .true and
+                forwardable_cli and
+                self.@"initial-command" == null and
+                !self.@"_xdg-terminal-exec" and
+                !self.@"_command-explicit")
+            {
+                self._forward_working_directory = forwardWorkingDirectory(alloc, wd) catch null;
             }
         },
     }
@@ -5367,6 +5382,12 @@ pub fn clone(
     // Copy the conditional set
     result._conditional_set = self._conditional_set;
 
+    // Runtime launch state, not a user configuration key; clone() must preserve it.
+    result._forward_working_directory = if (self._forward_working_directory) |wd|
+        try alloc_arena.dupeSentinel(u8, wd, 0)
+    else
+        null;
+
     return result;
 }
 
@@ -5471,6 +5492,43 @@ pub const ChangeIterator = struct {
     }
 };
 
+/// True when this launch can be handed to an existing single-instance app.
+///
+/// The parsed config does not say whether `working-directory` came from the
+/// CLI, config file, or default, so this checks raw argv. Only plain launches
+/// and `--working-directory` can be forwarded; other CLI overrides need a
+/// separate instance.
+fn cliLaunchForwardable() bool {
+    const args = global.args().vector;
+    if (args.len <= 1) return true;
+    for (args[1..]) |arg_raw| {
+        const arg = std.mem.sliceTo(arg_raw, 0);
+        if (std.mem.eql(u8, arg, "-e")) return false;
+        if (std.mem.startsWith(u8, arg, "--working-directory=")) continue;
+        if (std.mem.eql(u8, arg, "--gtk-single-instance=true")) {
+            // The desktop entry's Exec passes only this flag.
+            if (args.len == 2) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Resolves the working directory override for a forwarded CLI launch.
+fn forwardWorkingDirectory(alloc: Allocator, wd: WorkingDirectory) !?[:0]const u8 {
+    return switch (wd) {
+        .path => |path| try alloc.dupeSentinel(u8, path, 0),
+        .inherit => cwd: {
+            const cwd: std.Io.Dir = .cwd();
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = buf[0..try cwd.realPathFile(global.io(), ".", &buf)];
+            break :cwd try alloc.dupeSentinel(u8, path, 0);
+        },
+        .home => null,
+    };
+}
+
 /// This runs a heuristic to determine if we are likely running
 /// Ghostty in a CLI environment. We need this to change some behaviors.
 /// We should keep the set of behaviors that depend on this as small
@@ -5499,6 +5557,7 @@ fn probableCliEnvironment() bool {
     // To be fair, the legacy getenv path had more restrictive issues (no WASI
     // period, or Windows for that matter).
     if (global.environ().containsUnemptyConstant("TERM_PROGRAM")) return true;
+    if (global.environ().containsUnemptyConstant("VTE_VERSION")) return true;
 
     // CLI arguments makes things probable
     if (global.args().vector.len > 1) return true;

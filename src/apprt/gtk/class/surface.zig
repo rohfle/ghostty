@@ -3679,18 +3679,17 @@ pub const Surface = extern struct {
             priv.overrides.command,
             priv.overrides.shell_integration,
         );
-        if (priv.overrides.working_directory) |wd| {
-            const config_alloc = config.arenaAlloc();
-            var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, wd) };
-            try wd_val.finalize(config_alloc);
-            config.@"working-directory" = wd_val;
-        }
-
         // Properties that can impact surface init
         if (priv.font_size_request) |size| config.@"font-size" = size.points;
         if (priv.pwd) |pwd| {
             const config_alloc = config.arenaAlloc();
             var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, pwd) };
+            try wd_val.finalize(config_alloc);
+            config.@"working-directory" = wd_val;
+        }
+        if (priv.overrides.working_directory) |wd| {
+            const config_alloc = config.arenaAlloc();
+            var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, wd) };
             try wd_val.finalize(config_alloc);
             config.@"working-directory" = wd_val;
         }

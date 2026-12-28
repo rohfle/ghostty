@@ -443,7 +443,24 @@ pub const Window = extern struct {
             .shell_integration = overrides.shell_integration,
             .working_directory = overrides.working_directory,
             .title = overrides.title,
-        });
+        }, .config);
+    }
+
+    /// Create a new tab at the end of the tab bar, select it, and present
+    /// the window.
+    pub fn newTabEnd(self: *Self, parent_: ?*CoreSurface, overrides: Overrides) void {
+        const page = self.newTabPage(
+            parent_,
+            .tab,
+            .{
+                .command = overrides.command,
+                .shell_integration = overrides.shell_integration,
+                .working_directory = overrides.working_directory,
+                .title = overrides.title,
+            },
+            .end,
+        );
+        self.presentNewTab(page);
     }
 
     pub fn newTabForWindow(self: *Self, parent_: ?*CoreSurface, overrides: Overrides) void {
@@ -456,14 +473,29 @@ pub const Window = extern struct {
                 .working_directory = overrides.working_directory,
                 .title = overrides.title,
             },
+            .end,
         );
     }
+
+    /// Present the window and focus the new tab's active surface.
+    fn presentNewTab(self: *Self, page: *adw.TabPage) void {
+        if (gobject.ext.cast(Tab, page.getChild())) |tab| {
+            if (tab.getActiveSurface()) |surface| surface.present();
+        }
+        self.as(gtk.Window).present();
+    }
+
+    const NewTabPlacement = enum {
+        config,
+        end,
+    };
 
     fn newTabPage(
         self: *Self,
         parent_: ?*CoreSurface,
         context: apprt.surface.NewSurfaceContext,
         overrides: Overrides,
+        placement: NewTabPlacement,
     ) *adw.TabPage {
         const priv: *Private = self.private();
         const tab_view = priv.tab_view;
@@ -493,15 +525,18 @@ pub const Window = extern struct {
             // This should never happen.
             return tab_view.append(tab.as(gtk.Widget));
         };
-        const position = switch (config.@"window-new-tab-position") {
-            .current => current: {
-                const selected = tab_view.getSelectedPage() orelse
-                    break :current tab_view.getNPages();
-                const current = tab_view.getPagePosition(selected);
-                break :current current + 1;
-            },
-
+        const position = switch (placement) {
             .end => tab_view.getNPages(),
+            .config => switch (config.@"window-new-tab-position") {
+                .current => current: {
+                    const selected = tab_view.getSelectedPage() orelse
+                        break :current tab_view.getNPages();
+                    const current = tab_view.getPagePosition(selected);
+                    break :current current + 1;
+                },
+
+                .end => tab_view.getNPages(),
+            },
         };
 
         // Add the page and select it
@@ -1635,7 +1670,7 @@ pub const Window = extern struct {
         _: *adw.TabOverview,
         self: *Self,
     ) callconv(.c) *adw.TabPage {
-        return self.newTabPage(if (self.getActiveSurface()) |v| v.core() else null, .tab, .none);
+        return self.newTabPage(if (self.getActiveSurface()) |v| v.core() else null, .tab, .none, .config);
     }
 
     fn tabOverviewOpen(

@@ -17,6 +17,7 @@ const Application = @import("application.zig").Application;
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
 const Surface = @import("surface.zig").Surface;
 const SurfaceScrolledWindow = @import("surface_scrolled_window.zig").SurfaceScrolledWindow;
+const session_format = @import("../session_format.zig");
 const Overrides = @import("Overrides.zig");
 
 const log = std.log.scoped(.gtk_ghostty_split_tree);
@@ -274,6 +275,88 @@ pub const SplitTree = extern struct {
 
         // Replace our tree
         self.setTree(&new_tree);
+    }
+
+    pub fn setLastFocused(self: *Self, surface: ?*Surface) void {
+        const old = self.private().last_focused.get();
+        self.private().last_focused.set(surface);
+        if (old) |v| v.unref();
+    }
+
+    pub fn restoreTree(
+        self: *Self,
+        nodes: []const session_format.Node,
+        root: u32,
+        focused_leaf: usize,
+        zoomed_leaf: ?usize,
+    ) Allocator.Error!void {
+        const alloc = Application.default().allocator();
+        var leaves: std.ArrayList(*Surface) = .empty;
+        defer leaves.deinit(alloc);
+
+        var tree = try self.restoreTreeNode(alloc, nodes, root, &leaves);
+        defer tree.deinit();
+
+        if (zoomed_leaf) |zi| {
+            if (zi < leaves.items.len) {
+                if (tree.locate(leaves.items[zi])) |handle| {
+                    tree.zoomed = handle;
+                }
+            }
+        }
+        if (leaves.items.len > 0) {
+            const idx = std.math.clamp(focused_leaf, 0, leaves.items.len - 1);
+            self.setLastFocused(leaves.items[idx]);
+        }
+        self.setTree(&tree);
+    }
+
+    fn restoreTreeNode(
+        self: *Self,
+        alloc: Allocator,
+        nodes: []const session_format.Node,
+        idx: usize,
+        leaves: *std.ArrayList(*Surface),
+    ) Allocator.Error!Surface.Tree {
+        const node = nodes[idx];
+        if (node.leaf) |leaf| {
+            const cwd: ?[:0]const u8 = if (leaf.cwd) |cwd| cwd: {
+                if (cwd.len == 0) break :cwd null;
+                break :cwd try alloc.dupeSentinel(u8, cwd, 0);
+            } else null;
+
+            const surface: *Surface = .new(.{
+                .command = null,
+                .shell_integration = null,
+                .working_directory = cwd,
+                .title = null,
+            });
+            if (cwd) |v| alloc.free(v);
+
+            defer surface.unref();
+            _ = surface.refSink();
+            surface.bindIsSplit(self);
+            try leaves.append(alloc, surface);
+
+            return try Surface.Tree.init(alloc, surface);
+        }
+
+        const split = node.split orelse return error.OutOfMemory;
+        var left = try self.restoreTreeNode(alloc, nodes, split.left, leaves);
+        defer left.deinit();
+        var right = try self.restoreTreeNode(alloc, nodes, split.right, leaves);
+        defer right.deinit();
+        const direction: Surface.Tree.Split.Direction = switch (split.layout) {
+            .horizontal => .right,
+            .vertical => .down,
+        };
+        return try left.split(
+            alloc,
+            .root,
+            direction,
+            @floatCast(split.ratio),
+            &right,
+        );
     }
 
     pub fn resize(
@@ -772,6 +855,7 @@ pub const SplitTree = extern struct {
         }
 
         self.as(gobject.Object).notifyByPspec(properties.tree.impl.param_spec);
+        Application.default().sessionMarkDirty();
     }
 
     pub fn actionCloseSplit(
@@ -880,6 +964,7 @@ pub const SplitTree = extern struct {
         // the surface is destroyed.
         if (!surface.getFocused()) return;
         self.private().last_focused.set(surface);
+        Application.default().sessionMarkDirty();
 
         // Our active surface probably changed
         self.as(gobject.Object).notifyByPspec(properties.@"active-surface".impl.param_spec);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const adw = @import("adw");
 const gdk = @import("gdk");
 const gio = @import("gio");
@@ -18,6 +19,7 @@ const SplitTree = @import("split_tree.zig").SplitTree;
 const Surface = @import("surface.zig").Surface;
 const TitleDialog = @import("title_dialog.zig").TitleDialog;
 const tab_color_swatch = @import("tab_color_swatch.zig");
+const session_format = @import("../session_format.zig");
 const Overrides = @import("Overrides.zig");
 
 const log = std.log.scoped(.gtk_ghostty_window);
@@ -197,7 +199,7 @@ pub const Tab = extern struct {
         }
     }
 
-    pub fn new(config: ?*Config, overrides: Overrides) *Self {
+    fn newEmpty(config: ?*Config) *Self {
         const tab = gobject.ext.newInstance(Tab, .{});
 
         const priv: *Private = tab.private();
@@ -212,6 +214,13 @@ pub const Tab = extern struct {
         }
 
         tab.as(gobject.Object).notifyByPspec(properties.config.impl.param_spec);
+
+        return tab;
+    }
+
+    pub fn new(config: ?*Config, overrides: Overrides) *Self {
+        const tab = newEmpty(config);
+        const priv: *Private = tab.private();
 
         // Create our initial surface in the split tree.
         priv.split_tree.newSplit(.right, null, .{
@@ -228,6 +237,19 @@ pub const Tab = extern struct {
             },
         };
 
+        return tab;
+    }
+
+    pub fn newRestored(
+        config: ?*Config,
+        nodes: []const session_format.Node,
+        root: u32,
+        focused_leaf: usize,
+        zoomed_leaf: ?usize,
+    ) Allocator.Error!*Self {
+        const tab = newEmpty(config);
+        errdefer tab.unref();
+        try tab.getSplitTree().restoreTree(nodes, root, focused_leaf, zoomed_leaf);
         return tab;
     }
 
@@ -256,14 +278,25 @@ pub const Tab = extern struct {
     //---------------------------------------------------------------
     // Properties
 
+    pub fn getTitleOverride(self: *Self) ?[:0]const u8 {
+        return self.private().title_override;
+    }
+
     /// Overridden title. This will be generally be shown over the title
     /// unless this is unset (null).
     pub fn setTitleOverride(self: *Self, title: ?[:0]const u8) void {
         const priv = self.private();
+        const changed = changed: {
+            const old = priv.title_override;
+            if (old == null and title == null) break :changed false;
+            if (old == null or title == null) break :changed true;
+            break :changed !std.mem.eql(u8, old.?, title.?);
+        };
         if (priv.title_override) |v| glib.free(@ptrCast(@constCast(v)));
         priv.title_override = null;
         if (title) |v| priv.title_override = glib.ext.dupeZ(u8, v);
         self.as(gobject.Object).notifyByPspec(properties.@"title-override".impl.param_spec);
+        if (changed) Application.default().sessionMarkDirty();
     }
     fn titleDialogSet(
         _: *TitleDialog,
@@ -285,6 +318,7 @@ pub const Tab = extern struct {
         if (priv.tab_color_icon) |v| v.unref();
         priv.tab_color_icon = if (color) |c| tab_color_swatch.createIndicatorIcon(c) else null;
         self.syncColorIndicator();
+        Application.default().sessionMarkDirty();
     }
 
     pub fn syncColorIndicator(self: *Self) void {

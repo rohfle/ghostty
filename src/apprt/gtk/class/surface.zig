@@ -2179,6 +2179,18 @@ pub const Surface = extern struct {
         return self.private().pwd;
     }
 
+    /// Returns the working directory override supplied at creation, if any.
+    /// The slice is owned by the surface.
+    pub fn getWorkingDirectoryOverride(self: *Self) ?[:0]const u8 {
+        return self.private().overrides.working_directory;
+    }
+
+    /// Returns true when the surface was created with an explicit command
+    /// override, even before the core surface is initialized.
+    pub fn hasCommandOverride(self: *Self) bool {
+        return self.private().overrides.command != null;
+    }
+
     /// Set the pwd for this surface, copies the value.
     pub fn setPwd(self: *Self, pwd: ?[:0]const u8) void {
         const priv = self.private();
@@ -5044,6 +5056,7 @@ fn applyCommandOverrides(
 ) Allocator.Error!void {
     if (command) |value| {
         config.command = try value.clone(config.arenaAlloc());
+        config.@"_command-explicit" = true;
 
         if (shell_integration) |integration| {
             config.@"shell-integration" = integration;

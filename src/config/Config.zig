@@ -2303,6 +2303,8 @@ keybind: Keybinds = .{},
 ///     - Surfaces started with an explicit command are not saved or restored.
 ///     - Launching with an explicit command does not restore or modify session
 ///       state.
+///     - `+new-tab --working-directory=...` restores session state when no
+///       Ghostty window exists and adds the requested tab to the restored window.
 ///     - Launches with `gtk-single-instance = false` do not save or restore
 ///       session state.
 ///

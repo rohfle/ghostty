@@ -331,7 +331,12 @@ pub const SplitTree = extern struct {
                 .working_directory = cwd,
                 .title = null,
             });
-            if (cwd) |v| alloc.free(v);
+            // Set pwd before realization so lazily loaded restored tabs show
+            // their working directory as the fallback title.
+            if (cwd) |v| {
+                surface.setPwd(v);
+                alloc.free(v);
+            }
 
             defer surface.unref();
             _ = surface.refSink();

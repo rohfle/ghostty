@@ -551,6 +551,7 @@ pub const Tab = extern struct {
         tab_override_: ?[*:0]const u8,
         zoomed_: c_int,
         bell_ringing_: c_int,
+        pwd_: ?[*:0]const u8,
         _: *gobject.ParamSpec,
     ) callconv(.c) ?[*:0]const u8 {
         const zoomed = zoomed_ != 0;
@@ -558,18 +559,24 @@ pub const Tab = extern struct {
 
         // Our plain title is the manually tab overridden title if it exists,
         // otherwise the overridden title if it exists, otherwise
-        // the terminal title if it exists, otherwise a default string.
+        // the terminal title if it exists, otherwise the configured title,
+        // otherwise the working directory, otherwise a default string.
         const plain = plain: {
             const default = "Ghostty";
             const config_title: ?[*:0]const u8 = title: {
                 const config = config_ orelse break :title null;
                 break :title config.get().title orelse null;
             };
+            const pwd_title: ?[*:0]const u8 = if (pwd_) |pwd| pwd: {
+                if (std.mem.span(pwd).len == 0) break :pwd null;
+                break :pwd pwd;
+            } else null;
 
             const plain = tab_override_ orelse
                 surface_override_ orelse
                 terminal_ orelse
                 config_title orelse
+                pwd_title orelse
                 break :plain default;
             break :plain std.mem.span(plain);
         };

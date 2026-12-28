@@ -479,10 +479,19 @@ pub const Window = extern struct {
 
     /// Present the window and focus the new tab's active surface.
     fn presentNewTab(self: *Self, page: *adw.TabPage) void {
-        if (gobject.ext.cast(Tab, page.getChild())) |tab| {
-            if (tab.getActiveSurface()) |surface| surface.present();
-        }
         self.as(gtk.Window).present();
+        if (self.as(gtk.Window).isActive() == 0) {
+            // Wayland needs an activation token to raise the window.
+            self.winproto().setUrgent(true) catch |err| {
+                log.warn("failed to request window activation err={}", .{err});
+            };
+        }
+        if (gobject.ext.cast(Tab, page.getChild())) |tab| {
+            if (tab.getActiveSurface()) |surface| {
+                surface.present();
+                surface.grabFocus();
+            }
+        }
     }
 
     const NewTabPlacement = enum {

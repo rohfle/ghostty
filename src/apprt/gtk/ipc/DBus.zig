@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const gio = @import("gio");
 const glib = @import("glib");
+const gdk = @import("gdk");
 const global = @import("../../../global.zig");
 
 const apprt = @import("../../../apprt.zig");
@@ -154,9 +155,11 @@ pub fn send(self: *Self) (std.Io.Writer.Error || apprt.ipc.Errors)!void {
         self.payload_builder.open(platform_data_variant_type);
         defer self.payload_builder.close();
 
-        const environ = global.environ();
-        const token = environ.getPosix("XDG_ACTIVATION_TOKEN") orelse
-            environ.getPosix("DESKTOP_STARTUP_ID");
+        // GDK consumes and unsets the startup env vars, so read from its display.
+        const token = if (gdk.Display.getDefault()) |display|
+            if (display.getStartupNotificationId()) |value| std.mem.span(value) else null
+        else
+            null;
         if (token) |value| if (value.len > 0) {
             inline for (.{ "activation-token", "desktop-startup-id" }) |key| {
                 const option = glib.VariantType.new("{sv}");
